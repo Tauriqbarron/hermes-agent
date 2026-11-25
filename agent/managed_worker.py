@@ -398,6 +398,19 @@ def tool_frame(call_id, name, args, *result):
     return json.loads(json.dumps(frame, default=str))
 
 
+def _warm_memory_provider_import():
+    """Import ``memory.provider``'s module and the native stack it defers (numpy for an HRR or
+    embedding-backed provider) without constructing a provider. Agent construction resolves the
+    provider through ``plugins.memory``, and on Windows a first-time native import racing another
+    thread's import chain deadlocks (#58083), which is why ``hermes acp`` warms the same modules
+    before its own threads start. Warm under adopted authority, so a plugin that reads config on
+    import reads this worker's profile, never the launching process's."""
+    from plugins.memory import import_memory_provider_module
+
+    if not import_memory_provider_module():
+        logger.debug("memory provider not warmed (none configured or import failed; agent init reports that)")
+
+
 def execute(frame, channel):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
@@ -413,6 +426,9 @@ def execute(frame, channel):
     adopted = rpc('worker.adopt', **{k: v for k, v in scope.items() if k != 'epoch'})
     if adopted['owner_epoch'] != scope['epoch']:
         raise RuntimeError('stale_epoch')
+    # The process authority is adopted, and the store, watch and controls threads below are not
+    # started yet: pay the provider's native import here, not inside the turn's agent construction.
+    _warm_memory_provider_import()
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
